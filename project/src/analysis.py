@@ -82,15 +82,22 @@ def calculate_average_per_box(data):
 
 # 8. Анализ с помощью NumPy
 def numpy_analysis(data):
+    results = []
+
     values = np.array([get_amount(row) for row in data])
 
-    print("\nАнализ с помощью NumPy:")
-    print("Форма массива:", values.shape)
-    print("Средняя сумма продаж:", values.mean())
-    print("Максимальная сумма продаж:", values.max())
+    results.append("АНАЛИЗ С ПОМОЩЬЮ NUMPY")
+    results.append("")
+    results.append("Массив выручки:")
+    results.append(f"Форма массива: {values.shape}")
+    results.append(f"Средняя сумма продаж: ${values.mean():,.2f}")
+    results.append(f"Максимальная сумма продаж: ${values.max():,.2f}")
 
     above_average = values[values > values.mean()]
-    print("Количество значений выше среднего:", len(above_average))
+
+    results.append(
+        f"Количество значений выше среднего: {len(above_average)}"
+    )
 
     boxes = np.array([
         int(row["Boxes Shipped"]) for row in data
@@ -98,17 +105,20 @@ def numpy_analysis(data):
 
     table = np.column_stack((values, boxes))
 
-    print("Форма таблицы:", table.shape)
-    print("Первые три строки и два столбца:")
-    print(table[:3, :2])
+    results.append("")
+    results.append("ТАБЛИЦА ИЗ ДВУХ ЧИСЛОВЫХ СТОЛБЦОВ")
+    results.append(f"Форма таблицы: {table.shape}")
+    results.append("Первые три строки и два столбца:")
+
+    for row in table[:3, :2]:
+        results.append(str(row))
+
+    return results
 
 
 # Основная программа
 def main():
     data = load_data()
-
-    # Запускаем NumPy
-    numpy_analysis(data)
 
     total = calculate_total(data)
 
@@ -130,6 +140,8 @@ def main():
 
     results = []
 
+    results.append("АНАЛИЗ ПРОДАЖ ШОКОЛАДА")
+    results.append("")
     results.append(f"Строк в файле: {len(data)}")
     results.append(f"Общая выручка: ${total:,.2f}")
     results.append(f"Самая доходная страна: {best_country}")
@@ -161,9 +173,15 @@ def main():
         f"Средняя выручка на одну коробку в записи: ${average:.2f}"
     )
 
+    # Добавляем результаты NumPy
+    results.append("")
+    results.extend(numpy_analysis(data))
+
+    # Выводим все результаты в консоль
     for result in results:
         print(result)
 
+    # Сохраняем результаты в answers.txt
     project_folder = Path(__file__).resolve().parent.parent
     results_folder = project_folder / "results"
     results_folder.mkdir(exist_ok=True)
@@ -178,3 +196,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+
