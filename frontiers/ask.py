@@ -1,216 +1,306 @@
 import json
+import math
 import os
+import re
+from collections import Counter
 from pathlib import Path
 
-import numpy as np
 from dotenv import load_dotenv
-from openai import OpenAI
+from gigachat import GigaChat
+from gigachat.models import Chat, Messages, MessagesRole
 
 
 BASE_DIR = Path(__file__).resolve().parent
 INDEX_PATH = BASE_DIR / "index.json"
 
-
-INSTRUCTIONS = """
-Отвечай на русском языке.
-Если предоставлены учебные материалы, основывай ответ на них
-и ссылайся на идентификаторы соответствующих фрагментов в квадратных скобках,
-например [F03].
-Если материалов нет, отвечай на основе собственных знаний.
-Не выдумывай сведения. Если информации недостаточно,
-прямо сообщи об этом.
+RAG_INSTRUCTIONS = """
+Ты учебный помощник. Отвечай на русском языке.
+Используй только предоставленные учебные фрагменты как источник фактов.
+После каждого существенного утверждения указывай ID фрагмента в квадратных
+скобках, например [F012]. Используй только те ID, которые присутствуют
+в переданном контексте. Никогда не придумывай номера источников.
+Если в материалах нет ответа или данных недостаточно, прямо скажи об этом.
+Не дополняй ответ сведениями из собственной памяти.
+Пиши понятно и по существу.
 """
+
+NO_RAG_INSTRUCTIONS = """
+Ты учебный помощник. Ответь на вопрос на русском языке, используя собственные
+знания, а не учебные материалы из базы.
+Не добавляй ссылки, номера источников или обозначения вида [F01], [F02].
+Если не уверен в ответе, укажи это. Пиши понятно и по существу.
+"""
+
+STOP_WORDS = {
+    "что", "такое", "это", "как", "какой", "какая", "какие", "каких",
+    "каком", "какова", "объясни", "сформулируй", "расскажи", "почему",
+    "зачем", "для", "при", "из", "на", "в", "и", "а", "или", "по",
+    "с", "со", "к", "от", "до", "над", "под", "же", "ли", "бы",
+    "является", "можно", "нужно", "определение", "понятие"
+}
+
+
+def tokenize(text):
+    """Разбивает текст на слова так же, как при построении индекса."""
+    return re.findall(r"[a-zа-яё0-9]+", text.lower())
 
 
 def load_index():
+    """Загружает и проверяет TF-IDF-индекс."""
     if not INDEX_PATH.exists():
-        raise FileNotFoundError("Файл index.json не найден")
+        raise FileNotFoundError(
+            f"Файл индекса не найден: {INDEX_PATH}. Сначала запустите build_index.py"
+        )
 
     with open(INDEX_PATH, "r", encoding="utf-8") as file:
-        records = json.load(file)
+        index_data = json.load(file)
 
+    if not isinstance(index_data, dict) or index_data.get("method") != "tf-idf":
+        raise ValueError(
+            "Формат index.json не соответствует TF-IDF. "
+            "Сначала заново запустите build_index.py."
+        )
+
+    vocabulary = index_data.get("vocabulary")
+    idf = index_data.get("idf")
+    records = index_data.get("records")
+
+    if not isinstance(vocabulary, list) or not isinstance(idf, dict):
+        raise ValueError("В индексе отсутствует словарь TF-IDF.")
     if not isinstance(records, list) or not records:
-        raise ValueError("Индекс пуст или имеет неправильный формат")
+        raise ValueError("Индекс пуст или имеет неправильный формат.")
+    if set(vocabulary) != set(idf):
+        raise ValueError("Словарь и значения IDF в индексе не совпадают.")
 
-    required_fields = {"id", "text", "source", "embedding"}
     identifiers = set()
-    dimensions = set()
-
     for number, record in enumerate(records, start=1):
-        if not isinstance(record, dict):
-            raise ValueError(f"Запись {number} не является словарём")
-
-        if not required_fields.issubset(record):
-            raise ValueError(
-                f"В записи {number} отсутствуют обязательные поля"
-            )
+        required_fields = {"id", "text", "source", "vector"}
+        if not isinstance(record, dict) or not required_fields.issubset(record):
+            raise ValueError(f"Некорректная запись индекса №{number}.")
 
         for field in ("id", "text", "source"):
             if not isinstance(record[field], str) or not record[field].strip():
-                raise ValueError(
-                    f"Некорректное поле {field} в записи {number}"
-                )
+                raise ValueError(f"Поле {field} в записи №{number} некорректно.")
 
         if record["id"] in identifiers:
             raise ValueError(f"Повторяющийся ID: {record['id']}")
-
         identifiers.add(record["id"])
 
-        try:
-            embedding = np.asarray(record["embedding"], dtype=float)
-        except (TypeError, ValueError):
-            raise ValueError(f"Некорректный вектор: {record['id']}")
+        if not isinstance(record["vector"], dict):
+            raise ValueError(f"Вектор записи {record['id']} имеет неверный формат.")
 
-        if embedding.ndim != 1 or len(embedding) == 0:
-            raise ValueError(
-                f"Некорректная размерность вектора: {record['id']}"
-            )
-
-        if not np.all(np.isfinite(embedding)):
-            raise ValueError(
-                f"Вектор содержит некорректные числа: {record['id']}"
-            )
-
-        if np.linalg.norm(embedding) == 0:
-            raise ValueError(f"Нулевой вектор: {record['id']}")
-
-        dimensions.add(len(embedding))
-
-    if len(dimensions) != 1:
-        raise ValueError("Размерности векторов различаются")
-
-    return records
+    print(f"Загружено фрагментов: {len(records)}")
+    return set(vocabulary), idf, records
 
 
-def get_query_embedding(client, model, question):
-    query_prefix = os.getenv("QUERY_PREFIX", "")
+def create_query_vector(question, vocabulary, idf):
+    """Создаёт нормированный TF-IDF-вектор вопроса."""
+    tokens = [
+        word for word in tokenize(question)
+        if word in vocabulary and word not in STOP_WORDS
+    ]
+    counts = Counter(tokens)
+    total_words = sum(counts.values())
 
-    response = client.embeddings.create(
-        model=model,
-        input=[query_prefix + question],
-        encoding_format="float",
-    )
+    if not total_words:
+        return {}
 
-    return response.data[0].embedding
+    vector = {
+        word: (count / total_words) * idf[word]
+        for word, count in counts.items()
+    }
+    norm = math.sqrt(sum(value * value for value in vector.values()))
+    if norm:
+        vector = {word: value / norm for word, value in vector.items()}
+    return vector
 
 
 def cosine_similarity(a, b):
-    a = np.asarray(a, dtype=float)
-    b = np.asarray(b, dtype=float)
-
-    if a.shape != b.shape:
-        raise ValueError("Размерности векторов не совпадают")
-
-    norm_a = np.linalg.norm(a)
-    norm_b = np.linalg.norm(b)
-
-    if norm_a == 0 or norm_b == 0:
-        raise ValueError("Невозможно сравнить нулевой вектор")
-
-    return float(np.dot(a, b) / (norm_a * norm_b))
+    """Вычисляет косинусное сходство двух разреженных векторов."""
+    if not a or not b:
+        return 0.0
+    if len(a) > len(b):
+        a, b = b, a
+    dot_product = sum(value * b.get(word, 0.0) for word, value in a.items())
+    norm_a = math.sqrt(sum(value * value for value in a.values()))
+    norm_b = math.sqrt(sum(value * value for value in b.values()))
+    if not norm_a or not norm_b:
+        return 0.0
+    return dot_product / (norm_a * norm_b)
 
 
-def search(question, records, query_embedding):
+def phrase_bonus(question, record_text):
+    """Повышает рейтинг фрагментов с точным названием понятия."""
+    query_words = [
+        word for word in tokenize(question)
+        if word not in STOP_WORDS and len(word) > 2
+    ]
+    text_words = tokenize(record_text)
+    if len(query_words) < 2 or not text_words:
+        return 0.0
+
+    text = " ".join(text_words)
+    bonus = 0.0
+
+    # Проверяем соседние пары значимых слов вопроса:
+    # например, «электрическое сопротивление» или «закон Кирхгофа».
+    for first, second in zip(query_words, query_words[1:]):
+        phrase = f"{first} {second}"
+        if phrase in text:
+            bonus = max(bonus, 0.30)
+
+    # Точное совпадение всех значимых слов даёт дополнительный небольшой бонус.
+    if all(word in text_words for word in query_words):
+        bonus += 0.10
+
+    return bonus
+
+
+def search(records, query_vector, question, top_k=3):
+    """Ранжирует фрагменты по TF-IDF и совпадению ключевых фраз."""
     results = []
 
     for record in records:
-        score = cosine_similarity(query_embedding, record["embedding"])
-
+        lexical_score = cosine_similarity(query_vector, record["vector"])
+        bonus = phrase_bonus(question, record["text"])
+        score = lexical_score + bonus
         results.append({
             "id": record["id"],
             "text": record["text"],
             "source": record["source"],
             "score": score,
+            "lexical_score": lexical_score,
         })
 
     results.sort(key=lambda item: item["score"], reverse=True)
+    return results[:top_k]
 
-    return results[:3]
+
+def ask_gigachat(client, model, messages):
+    """Отправляет запрос GigaChat и возвращает текст ответа."""
+    response = client.chat(Chat(model=model, messages=messages))
+
+    choices = getattr(response, "choices", None)
+    if not choices:
+        raise ValueError("GigaChat вернул пустой ответ: отсутствует choices.")
+
+    content = getattr(choices[0].message, "content", None)
+    if not isinstance(content, str) or not content.strip():
+        raise ValueError("В ответе GigaChat отсутствует текст.")
+    return content.strip()
 
 
 def generate_answers(client, model, question, results):
-    labelled_fragments = []
+    """Генерирует ответы с RAG и без RAG с разными инструкциями."""
+    # Не передаём модели фрагменты, которые почти не связаны с вопросом.
+    relevant_results = [item for item in results if item["score"] >= 0.04]
 
-    for fragment in results:
-        labelled_fragments.append(
-            f"[{fragment['id']}]\n{fragment['text']}"
+    print("\n" + "=" * 60)
+    print("ОТВЕТ С ИСПОЛЬЗОВАНИЕМ RAG")
+    print("=" * 60)
+
+    if not relevant_results:
+        print(
+            "В корпусе не найдено достаточно подходящих фрагментов. "
+            "Попробуйте сформулировать вопрос иначе."
+        )
+    else:
+        context_parts = []
+        for fragment in relevant_results:
+            context_parts.append(
+                f"[{fragment['id']}]\n"
+                f"Источник: {fragment['source']}\n"
+                f"{fragment['text']}"
+            )
+
+        rag_input = (
+            "Ответь на вопрос, опираясь на следующие учебные материалы. "
+            "Если материал не содержит нужной информации, сообщи об этом.\n\n"
+            "УЧЕБНЫЕ МАТЕРИАЛЫ:\n\n"
+            f"{'\n\n'.join(context_parts)}\n\n"
+            f"ВОПРОС:\n{question}"
         )
 
-    rag_input = (
-        "Учебные материалы:\n\n"
-        + "\n\n".join(labelled_fragments)
-        + "\n\nВопрос:\n"
-        + question
+        rag_answer = ask_gigachat(
+            client,
+            model,
+            [
+                Messages(role=MessagesRole.SYSTEM, content=RAG_INSTRUCTIONS),
+                Messages(role=MessagesRole.USER, content=rag_input),
+            ],
+        )
+        print(rag_answer)
+
+    print("\n" + "=" * 60)
+    print("ОТВЕТ БЕЗ ИСПОЛЬЗОВАНИЯ RAG")
+    print("=" * 60)
+
+    answer_without_rag = ask_gigachat(
+        client,
+        model,
+        [
+            Messages(role=MessagesRole.SYSTEM, content=NO_RAG_INSTRUCTIONS),
+            Messages(role=MessagesRole.USER, content=question),
+        ],
     )
-
-    print("\nЗапрос к модели с RAG:")
-    print(rag_input)
-
-    response_rag = client.responses.create(
-        model=model,
-        instructions=INSTRUCTIONS,
-        input=rag_input,
-    )
-
-    response_without_rag = client.responses.create(
-        model=model,
-        instructions=INSTRUCTIONS,
-        input=question,
-    )
-
-    print("\nОтвет с RAG:")
-    print(response_rag.output_text)
-
-    print("\nОтвет без RAG:")
-    print(response_without_rag.output_text)
+    print(answer_without_rag)
 
 
 def main():
     load_dotenv(BASE_DIR / ".env")
 
-    api_key = os.getenv("LLM_API_KEY")
-    base_url = os.getenv("LLM_BASE_URL")
-    embedding_model = os.getenv("EMBEDDING_MODEL")
+    credentials = os.getenv("GIGACHAT_CREDENTIALS")
+    scope = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
     llm_model = os.getenv("LLM_MODEL")
+    base_url = os.getenv("GIGACHAT_BASE_URL", "https://api.giga.chat/v1")
 
-    if not api_key or not base_url or not embedding_model:
-        raise RuntimeError("Не заданы настройки API в файле .env")
+    if not credentials:
+        raise RuntimeError("Не задан GIGACHAT_CREDENTIALS в файле .env.")
+    if not llm_model:
+        raise RuntimeError("Не задана модель LLM_MODEL в файле .env.")
 
-    client = OpenAI(
-        api_key=api_key,
-        base_url=base_url,
-    )
-
-    records = load_index()
-
-    question = input("Введите вопрос: ").strip()
-
+    vocabulary, idf, records = load_index()
+    question = input("\nВведите вопрос: ").strip()
     if not question:
-        raise ValueError("Вопрос не может быть пустым")
+        raise ValueError("Вопрос не может быть пустым.")
 
-    query_embedding = get_query_embedding(
-        client,
-        embedding_model,
-        question,
-    )
+    query_vector = create_query_vector(question, vocabulary, idf)
+    if not query_vector:
+        raise ValueError(
+            "В вопросе нет значимых слов из словаря корпуса. "
+            "Попробуйте использовать термины из учебных материалов."
+        )
 
-    results = search(question, records, query_embedding)
+    results = search(records, query_vector, question, top_k=3)
 
-    print("\nТри наиболее подходящих фрагмента:\n")
+    print("\n" + "=" * 60)
+    print("ТРИ НАИБОЛЕЕ ПОДХОДЯЩИХ ФРАГМЕНТА")
+    print("=" * 60)
 
     for result in results:
-        print(f"ID: {result['id']}")
-        print(f"Сходство: {result['score']:.3f}")
+        print(f"\nID: {result['id']}")
+        print(f"Сходство: {result['score']:.4f}")
+        print(f"TF-IDF: {result['lexical_score']:.4f}")
         print(f"Источник: {result['source']}")
         print(f"Текст: {result['text']}")
         print("-" * 60)
 
-    if not llm_model:
-        print("\nLLM_MODEL пока не задан. Генерация ответов пропущена.")
-        return
-
-    generate_answers(client, llm_model, question, results)
+    print("\nПодключение к GigaChat...")
+    with GigaChat(
+        base_url=base_url,
+        credentials=credentials,
+        scope=scope,
+        verify_ssl_certs=False,
+    ) as client:
+        print("Подключение выполнено.")
+        generate_answers(client, llm_model, question, results)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        print("\nОшибка выполнения программы:")
+        print(error)
+
+

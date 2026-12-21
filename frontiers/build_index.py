@@ -1,19 +1,25 @@
 import json
-import os
+import math
+import re
+from collections import Counter
 from pathlib import Path
-
-from dotenv import load_dotenv
-from openai import OpenAI
 
 
 BASE_DIR = Path(__file__).resolve().parent
 CORPUS_PATH = BASE_DIR / "corpus.json"
 INDEX_PATH = BASE_DIR / "index.json"
 
-BATCH_SIZE = 16
+
+def tokenize(text):
+    """Разбивает текст на слова для TF-IDF-поиска."""
+    return re.findall(r"[a-zа-яё0-9]+", text.lower())
 
 
 def load_corpus():
+    """Загружает и проверяет учебные материалы."""
+    if not CORPUS_PATH.exists():
+        raise FileNotFoundError("Файл corpus.json не найден")
+
     with open(CORPUS_PATH, "r", encoding="utf-8") as file:
         records = json.load(file)
 
@@ -23,113 +29,109 @@ def load_corpus():
     required_fields = {"id", "text", "source"}
     identifiers = set()
 
-    for record in records:
+    for number, record in enumerate(records, start=1):
         if not isinstance(record, dict):
-            raise ValueError("Каждая запись должна быть словарём")
+            raise ValueError(f"Запись {number} должна быть словарём")
 
         if not required_fields.issubset(record):
-            raise ValueError("В записи отсутствуют обязательные поля")
+            raise ValueError(
+                f"В записи {number} отсутствуют обязательные поля"
+            )
 
-        if not record["id"] or not record["text"] or not record["source"]:
-            raise ValueError("Поля id, text и source не должны быть пустыми")
+        for field in ("id", "text", "source"):
+            if not isinstance(record[field], str) or not record[field].strip():
+                raise ValueError(
+                    f"Поле {field} в записи {number} пустое или некорректное"
+                )
 
         if record["id"] in identifiers:
             raise ValueError(f"Повторяющийся ID: {record['id']}")
 
         identifiers.add(record["id"])
 
+    print(f"Загружено фрагментов: {len(records)}")
     return records
 
 
-def create_embeddings(client, model, records):
-    document_prefix = os.getenv("DOCUMENT_PREFIX", "")
-    embeddings = [None] * len(records)
+def create_tfidf_vectors(records):
+    """Создаёт TF-IDF-векторы без внешних моделей и API."""
+    tokenized_texts = [tokenize(record["text"]) for record in records]
 
-    for start in range(0, len(records), BATCH_SIZE):
-        batch = records[start:start + BATCH_SIZE]
+    if not any(tokenized_texts):
+        raise ValueError("В корпусе не найдено слов для индексации")
 
-        texts = [
-            document_prefix + record["text"]
-            for record in batch
-        ]
+    document_frequency = Counter()
+    for tokens in tokenized_texts:
+        document_frequency.update(set(tokens))
 
-        response = client.embeddings.create(
-            model=model,
-            input=texts,
-            encoding_format="float",
-        )
+    vocabulary = sorted(document_frequency)
+    total_documents = len(records)
+    idf = {
+        word: math.log((1 + total_documents) / (1 + document_frequency[word])) + 1
+        for word in vocabulary
+    }
 
-        received_indexes = set()
+    vectors = []
+    for number, tokens in enumerate(tokenized_texts, start=1):
+        counts = Counter(tokens)
+        total_words = len(tokens)
 
-        for item in response.data:
-            index = item.index
+        vector = {}
+        if total_words:
+            for word, count in counts.items():
+                tf = count / total_words
+                vector[word] = tf * idf[word]
 
-            if index < 0 or index >= len(batch):
-                raise ValueError("Некорректный индекс эмбеддинга")
+        norm = math.sqrt(sum(value * value for value in vector.values()))
+        if norm:
+            vector = {
+                word: value / norm
+                for word, value in vector.items()
+            }
 
-            if index in received_indexes:
-                raise ValueError("Повторяющийся индекс эмбеддинга")
+        vectors.append(vector)
+        print(f"Обработка фрагмента: {number} из {total_documents}")
 
-            embeddings[start + index] = item.embedding
-            received_indexes.add(index)
-
-        if len(received_indexes) != len(batch):
-            raise ValueError("Получены не все эмбеддинги")
-
-    if any(embedding is None for embedding in embeddings):
-        raise ValueError("Не для всех фрагментов получены эмбеддинги")
-
-    return embeddings
+    return vocabulary, idf, vectors
 
 
-def save_index(records, embeddings):
+def save_index(records, vocabulary, idf, vectors):
+    """Сохраняет тексты, словарь и TF-IDF-векторы в index.json."""
     indexed_records = []
 
-    for record, embedding in zip(records, embeddings):
+    for record, vector in zip(records, vectors):
         indexed_records.append({
             "id": record["id"],
             "text": record["text"],
             "source": record["source"],
-            "embedding": embedding,
+            "vector": vector
         })
 
-    dimensions = {len(record["embedding"]) for record in indexed_records}
-
-    if len(dimensions) != 1:
-        raise ValueError("Размерности эмбеддингов различаются")
+    index_data = {
+        "method": "tf-idf",
+        "vocabulary": vocabulary,
+        "idf": idf,
+        "records": indexed_records
+    }
 
     with open(INDEX_PATH, "w", encoding="utf-8") as file:
-        json.dump(
-            indexed_records,
-            file,
-            ensure_ascii=False,
-            indent=2,
-        )
+        json.dump(index_data, file, ensure_ascii=False, indent=2)
 
+    print("\nИндекс успешно создан!")
     print(f"Количество фрагментов: {len(indexed_records)}")
-    print(f"Размерность векторов: {dimensions.pop()}")
-    print(f"Индекс сохранён: {INDEX_PATH}")
+    print(f"Количество слов в словаре: {len(vocabulary)}")
+    print(f"Файл сохранён: {INDEX_PATH}")
 
 
 def main():
-    load_dotenv(BASE_DIR / ".env")
-
-    api_key = os.getenv("LLM_API_KEY")
-    base_url = os.getenv("LLM_BASE_URL")
-    model = os.getenv("EMBEDDING_MODEL")
-
-    if not api_key or not base_url or not model:
-        raise RuntimeError("Не заданы настройки API в файле .env")
-
-    client = OpenAI(
-        api_key=api_key,
-        base_url=base_url,
-    )
-
     records = load_corpus()
-    embeddings = create_embeddings(client, model, records)
-    save_index(records, embeddings)
+    vocabulary, idf, vectors = create_tfidf_vectors(records)
+    save_index(records, vocabulary, idf, vectors)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as error:
+        print("\nОшибка выполнения программы:")
+        print(error)

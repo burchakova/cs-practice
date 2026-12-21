@@ -1,12 +1,12 @@
+
 import json
 import re
-import shutil
 from pathlib import Path
-
 from pypdf import PdfReader
 
 
 BASE_DIR = Path(__file__).resolve().parent
+
 SOURCES_DIR = BASE_DIR / "sources"
 CONVERTED_DIR = BASE_DIR / "converted_txt"
 OUTPUT_PATH = BASE_DIR / "corpus.json"
@@ -15,8 +15,14 @@ TARGET_WORDS = 120
 MIN_WORDS = 80
 MAX_WORDS = 180
 
-# Формулы и ключевые определения, которые в исходных PDF могут быть картинками
-# или извлекаться с искажениями. Внесены вручную по смыслу разделов 1.1–1.8.
+MIN_RECORDS = 50
+MAX_RECORDS = 100
+
+EXPECTED_SECTIONS = {
+    f"1.{number}" for number in range(1, 9)
+}
+
+
 MANUAL_FORMULAS = {
     "1.1": {
         1: [
@@ -89,192 +95,402 @@ MANUAL_FORMULAS = {
 }
 
 
-def clean_page(text: str) -> str:
+def count_words(text):
+    """Подсчитывает количество слов."""
+
+    return len(text.split())
+
+
+def clean_page(text):
+    """Очищает текст страницы от лишних элементов."""
+
     cleaned = []
 
     for line in text.splitlines():
+
         line = line.strip()
+
         if not line:
             continue
+
         if re.match(r"\d{2}\.\d{2}\.\d{4},", line):
             continue
+
         if line.startswith(("https://", "http://")):
             continue
 
-        for noise in (
-            "Главная", "Новости", "Доступ к бесплатным урокам",
+        noise_words = (
+            "Главная",
+            "Новости",
+            "Доступ к бесплатным урокам",
             "Бесплатные онлайн учебники",
             "Бесплатная подготовка по всем предметам онлайн",
-        ):
+        )
+
+        for noise in noise_words:
             line = line.replace(noise, " ")
 
         if "© Физикон" in line or "E-mail:" in line:
             continue
 
         line = re.sub(r"\s+", " ", line).strip()
+
         if line:
             cleaned.append(line)
 
-    text = " ".join(cleaned)
-    text = re.sub(r"\s+", " ", text)
-    return text.strip()
+    return " ".join(cleaned)
 
 
-def split_sentences(text: str) -> list[str]:
-    return re.split(r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])", text)
+def split_sentences(text):
+    """Разделяет текст на предложения."""
+
+    return re.split(
+        r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])",
+        text
+    )
 
 
-def count_words(text: str) -> int:
-    return len(text.split())
+def make_chunks(pages):
+    """Формирует фрагменты заданного объёма."""
 
-
-def make_chunks(pages: list[tuple[int, str]]) -> list[list[tuple[str, int]]]:
     sentences = []
 
     for page_number, text in pages:
+
         for sentence in split_sentences(text):
+
             sentence = sentence.strip()
+
             if count_words(sentence) >= 5:
                 sentences.append((sentence, page_number))
+
+    # Разбиваем слишком длинные предложения
+    # на части, чтобы не превышать MAX_WORDS.
+
+    prepared = []
+
+    for sentence, page_number in sentences:
+
+        words = sentence.split()
+
+        if len(words) > MAX_WORDS:
+
+            for start in range(0, len(words), TARGET_WORDS):
+
+                part = " ".join(
+                    words[start:start + TARGET_WORDS]
+                )
+
+                prepared.append((part, page_number))
+
+        else:
+            prepared.append((sentence, page_number))
 
     chunks = []
     current = []
     current_words = 0
 
-    for sentence, page_number in sentences:
+    for sentence, page_number in prepared:
+
         words = count_words(sentence)
 
-        if current and (
-            current_words >= TARGET_WORDS
-            or current_words + words > MAX_WORDS
-        ):
+        if current and current_words + words > MAX_WORDS:
+
             chunks.append(current)
+
             current = []
             current_words = 0
 
         current.append((sentence, page_number))
         current_words += words
 
+        if current_words >= TARGET_WORDS:
+
+            chunks.append(current)
+
+            current = []
+            current_words = 0
+
     if current:
-        if chunks and current_words < MIN_WORDS:
-            combined = chunks[-1] + current
-            best_split = None
-            best_difference = None
 
-            for split_index in range(1, len(combined)):
-                left = combined[:split_index]
-                right = combined[split_index:]
+        if chunks:
 
-                left_words = sum(count_words(s) for s, _ in left)
-                right_words = sum(count_words(s) for s, _ in right)
+            previous = chunks[-1]
 
-                if (
-                    MIN_WORDS <= left_words <= MAX_WORDS
-                    and MIN_WORDS <= right_words <= MAX_WORDS
-                ):
-                    difference = abs(right_words - TARGET_WORDS)
+            combined = previous + current
 
-                    if best_difference is None or difference < best_difference:
-                        best_split = split_index
-                        best_difference = difference
+            combined_words = sum(
+                count_words(sentence)
+                for sentence, _ in combined
+            )
 
-            if best_split is not None:
-                chunks[-1] = combined[:best_split]
-                chunks.append(combined[best_split:])
+            if combined_words <= MAX_WORDS:
+
+                chunks[-1] = combined
+
             else:
-                chunks.append(current)
+
+                # Переносим предложения из предыдущего
+                # фрагмента в последний, чтобы увеличить его.
+
+                while (
+                    sum(count_words(s) for s, _ in current)
+                    < MIN_WORDS
+                    and len(previous) > 1
+                ):
+
+                    candidate = previous[-1]
+
+                    if (
+                        sum(count_words(s) for s, _ in previous[:-1])
+                        < MIN_WORDS
+                    ):
+                        break
+
+                    previous.pop()
+                    current.insert(0, candidate)
+
         else:
             chunks.append(current)
 
     return chunks
 
 
-def process_pdf(pdf_path: Path):
-    reader = PdfReader(str(pdf_path))
-    section_match = re.match(r"(\d+\.\d+)", pdf_path.stem)
-    section = section_match.group(1) if section_match else pdf_path.stem
+def process_pdf(pdf_path):
+    """Извлекает текст и формулы из PDF."""
+
+    try:
+        reader = PdfReader(str(pdf_path))
+    except Exception as error:
+        raise ValueError(
+            f"Не удалось открыть {pdf_path.name}: {error}"
+        )
+
+    if reader.is_encrypted:
+        raise ValueError(
+            f"PDF защищён паролем: {pdf_path.name}"
+        )
+
+    section_match = re.match(
+        r"(\d+\.\d+)",
+        pdf_path.stem
+    )
+
+    if not section_match:
+        raise ValueError(
+            f"Некорректное название PDF: {pdf_path.name}. "
+            "Ожидается формат 1.1, 1.2 и т. д."
+        )
+
+    section = section_match.group(1)
+
+    if section not in EXPECTED_SECTIONS:
+        raise ValueError(
+            f"Неожиданный раздел: {section}"
+        )
+
     formula_map = MANUAL_FORMULAS.get(section, {})
 
     pages_for_chunks = []
     converted_pages = []
 
     for page_number, page in enumerate(reader.pages, start=1):
-        text = clean_page(page.extract_text() or "")
+
+        text = clean_page(
+            page.extract_text() or ""
+        )
+
         formulas = formula_map.get(page_number, [])
 
         body_text = text
+
         if formulas:
-            formula_block = " " + " ".join(formulas)
-            text = (text + formula_block).strip()
+            text = (
+                text + " " + " ".join(formulas)
+            ).strip()
 
         if text:
-            pages_for_chunks.append((page_number, text))
-            converted_pages.append((page_number, body_text, formulas))
 
-    return make_chunks(pages_for_chunks), converted_pages, section
+            pages_for_chunks.append(
+                (page_number, text)
+            )
+
+            converted_pages.append(
+                (page_number, body_text, formulas)
+            )
+
+    chunks = make_chunks(pages_for_chunks)
+
+    return chunks, converted_pages, section
+
+
+def validate_chunks(chunks, filename):
+    """Проверяет объём каждого фрагмента."""
+
+    valid_chunks = []
+
+    for number, chunk in enumerate(chunks, start=1):
+
+        text = " ".join(
+            sentence for sentence, _ in chunk
+        )
+
+        words = count_words(text)
+
+        if MIN_WORDS <= words <= MAX_WORDS:
+
+            valid_chunks.append(chunk)
+
+        else:
+
+            print(
+                f"Предупреждение: {filename}, "
+                f"фрагмент {number} содержит {words} слов."
+            )
+
+    return valid_chunks
 
 
 def main():
-    pdf_files = sorted(SOURCES_DIR.glob("*.pdf"))
+
+    if not SOURCES_DIR.exists():
+        raise FileNotFoundError(
+            "Папка sources не найдена."
+        )
+
+    pdf_files = sorted(
+        SOURCES_DIR.glob("*.pdf")
+    )
+
     if not pdf_files:
         raise FileNotFoundError(
-            "В папке sources не найдены PDF-файлы. "
-            "Положите исходные PDF в папку sources рядом с make_corpus.py."
+            "В папке sources не найдены PDF-файлы."
         )
 
-    if CONVERTED_DIR.exists():
-        shutil.rmtree(CONVERTED_DIR)
-    CONVERTED_DIR.mkdir(parents=True, exist_ok=True)
+    CONVERTED_DIR.mkdir(
+        parents=True,
+        exist_ok=True
+    )
 
     records = []
+    processed_sections = set()
 
     for pdf_path in pdf_files:
-        chunks, converted_pages, section = process_pdf(pdf_path)
-        url = (
-            "https://physics.ru/courses/op25part1/"
-            f"content/chapter1/section/paragraph{section.split('.')[1]}/theory.html"
+
+        chunks, converted_pages, section = process_pdf(
+            pdf_path
         )
 
-        txt_path = CONVERTED_DIR / f"{pdf_path.stem}.txt"
-        with open(txt_path, "w", encoding="utf-8") as file:
+        processed_sections.add(section)
+
+        url = (
+            "https://physics.ru/courses/op25part1/"
+            f"content/chapter1/section/paragraph"
+            f"{section.split('.')[1]}/theory.html"
+        )
+
+        txt_path = (
+            CONVERTED_DIR / f"{pdf_path.stem}.txt"
+        )
+
+        with open(
+            txt_path,
+            "w",
+            encoding="utf-8"
+        ) as file:
+
             for page_number, text, formulas in converted_pages:
-                file.write(f"[Страница {page_number}]\n")
-                file.write(text)
-                file.write("\n")
-                if formulas:
-                    for formula in formulas:
-                        file.write(f"- {formula}\n")
+
+                file.write(
+                    f"[Страница {page_number}]\n"
+                )
+
+                file.write(text + "\n")
+
+                for formula in formulas:
+                    file.write(f"- {formula}\n")
+
                 file.write("\n")
 
-        for chunk in chunks:
-            text = " ".join(sentence for sentence, _ in chunk)
-            start_page = min(page for _, page in chunk)
-            end_page = max(page for _, page in chunk)
+        valid_chunks = validate_chunks(
+            chunks,
+            pdf_path.name
+        )
 
-            if count_words(text) < MIN_WORDS:
-                continue
+        for chunk in valid_chunks:
+
+            text = " ".join(
+                sentence for sentence, _ in chunk
+            )
+
+            start_page = min(
+                page for _, page in chunk
+            )
+
+            end_page = max(
+                page for _, page in chunk
+            )
 
             records.append({
                 "id": f"F{len(records) + 1:03d}",
                 "text": text,
                 "source": (
-                    f"Электрические цепи постоянного тока, §{section}, "
-                    f"стр. {start_page}–{end_page}, {url}"
-                ),
+                    f"Электрические цепи постоянного тока, "
+                    f"§{section}, стр. {start_page}–{end_page}, "
+                    f"{url}"
+                )
             })
 
-        print(f"{pdf_path.name}: {len(chunks)} кандидатов; TXT: {txt_path.name}")
+        print(
+            f"{pdf_path.name}: "
+            f"{len(valid_chunks)} корректных фрагментов; "
+            f"TXT: {txt_path.name}"
+        )
 
-    with open(OUTPUT_PATH, "w", encoding="utf-8") as file:
-        json.dump(records, file, ensure_ascii=False, indent=2)
+    missing_sections = EXPECTED_SECTIONS - processed_sections
 
-    print("\nПодготовка завершена.")
-    print(f"Всего кандидатов: {len(records)}")
+    if missing_sections:
+
+        raise ValueError(
+            "Отсутствуют PDF-файлы разделов: "
+            + ", ".join(sorted(missing_sections))
+        )
+
+    if not MIN_RECORDS <= len(records) <= MAX_RECORDS:
+
+        raise ValueError(
+            f"Получено {len(records)} фрагментов. "
+            f"Необходимо от {MIN_RECORDS} до {MAX_RECORDS}."
+        )
+
+    with open(
+        OUTPUT_PATH,
+        "w",
+        encoding="utf-8"
+    ) as file:
+
+        json.dump(
+            records,
+            file,
+            ensure_ascii=False,
+            indent=2
+        )
+
+    print("\n" + "=" * 50)
+    print("ПОДГОТОВКА КОРПУСА ЗАВЕРШЕНА")
+    print("=" * 50)
+
+    print(f"Всего фрагментов: {len(records)}")
+    print(f"Количество разделов: {len(processed_sections)}")
     print(f"Файл корпуса: {OUTPUT_PATH}")
     print(f"Промежуточные TXT: {CONVERTED_DIR}")
-    if not 50 <= len(records) <= 100:
-        print("ПРЕДУПРЕЖДЕНИЕ: по заданию нужно 50–100 фрагментов; проверьте размер корпуса.")
 
 
 if __name__ == "__main__":
-    main()
+
+    try:
+        main()
+
+    except (FileNotFoundError, ValueError) as error:
+        print("\nОшибка:", error)
+        raise SystemExit(1)
