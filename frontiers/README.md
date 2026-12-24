@@ -29,7 +29,6 @@
 - `experiment_questions.md` — вопросы для экспериментов.
 - `experiment_report.md` — отчёт о результатах экспериментов.
 - `requirements.txt` — зависимости Python.
-- `.env.example` — пример конфигурации API.
 
 ## Настройка
 
