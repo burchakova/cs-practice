@@ -1,4 +1,3 @@
-
 import json
 import re
 from pathlib import Path
@@ -20,6 +19,18 @@ MAX_RECORDS = 100
 
 EXPECTED_SECTIONS = {
     f"1.{number}" for number in range(1, 9)
+}
+
+# Реальные названия разделов из PDF.
+SECTION_TITLES = {
+    "1.1": "Основные понятия электротехники",
+    "1.2": "Закон Ома для участка цепи",
+    "1.3": "Последовательное и параллельное соединение элементов электрической цепи",
+    "1.4": "Законы Кирхгофа",
+    "1.5": "Работа и мощность электрического тока",
+    "1.6": "Источники тока. Режимы работы. Соединение источников",
+    "1.7": "Элементы электрической цепи, электрические схемы",
+    "1.8": "Методы расчёта электрических цепей: наложение, эквивалентный генератор, узловые потенциалы, контурные токи",
 }
 
 
@@ -97,7 +108,6 @@ MANUAL_FORMULAS = {
 
 def count_words(text):
     """Подсчитывает количество слов."""
-
     return len(text.split())
 
 
@@ -111,6 +121,9 @@ def clean_page(text):
         line = line.strip()
 
         if not line:
+            continue
+
+        if re.fullmatch(r"\d{1,3}", line):
             continue
 
         if re.match(r"\d{2}\.\d{2}\.\d{4},", line):
@@ -143,7 +156,6 @@ def clean_page(text):
 
 def split_sentences(text):
     """Разделяет текст на предложения."""
-
     return re.split(
         r"(?<=[.!?])\s+(?=[А-ЯЁA-Z])",
         text
@@ -164,9 +176,8 @@ def make_chunks(pages):
             if count_words(sentence) >= 5:
                 sentences.append((sentence, page_number))
 
-    # Разбиваем слишком длинные предложения
-    # на части, чтобы не превышать MAX_WORDS.
-
+    # Разбиваем слишком длинные предложения на части,
+    # чтобы не превышать MAX_WORDS.
     prepared = []
 
     for sentence, page_number in sentences:
@@ -230,9 +241,8 @@ def make_chunks(pages):
 
             else:
 
-                # Переносим предложения из предыдущего
-                # фрагмента в последний, чтобы увеличить его.
-
+                # Переносим предложения из предыдущего фрагмента
+                # в последний, чтобы увеличить его.
                 while (
                     sum(count_words(s) for s, _ in current)
                     < MIN_WORDS
@@ -324,16 +334,18 @@ def process_pdf(pdf_path):
     return chunks, converted_pages, section
 
 
-def validate_chunks(chunks, filename):
-    """Проверяет объём каждого фрагмента."""
+def validate_chunks(chunks, filename, heading):
+    """Проверяет объём каждого фрагмента с учётом заголовка."""
 
     valid_chunks = []
 
     for number, chunk in enumerate(chunks, start=1):
 
-        text = " ".join(
+        body = " ".join(
             sentence for sentence, _ in chunk
         )
+
+        text = f"{heading}. {body}"
 
         words = count_words(text)
 
@@ -383,6 +395,14 @@ def main():
 
         processed_sections.add(section)
 
+        heading = f"§{section} {SECTION_TITLES.get(section, '')}".strip()
+
+        valid_chunks = validate_chunks(
+            chunks,
+            pdf_path.name,
+            heading
+        )
+
         url = (
             "https://physics.ru/courses/op25part1/"
             f"content/chapter1/section/paragraph"
@@ -412,16 +432,13 @@ def main():
 
                 file.write("\n")
 
-        valid_chunks = validate_chunks(
-            chunks,
-            pdf_path.name
-        )
-
         for chunk in valid_chunks:
 
-            text = " ".join(
+            body = " ".join(
                 sentence for sentence, _ in chunk
             )
+
+            text = f"{heading}. {body}"
 
             start_page = min(
                 page for _, page in chunk

@@ -89,7 +89,6 @@ def check_corpus(records):
             errors.append(
                 f"{record_id}: отсутствует текст."
             )
-
         else:
             words = len(text.split())
             word_counts.append(words)
@@ -104,6 +103,29 @@ def check_corpus(records):
                 errors.append(
                     f"{record_id}: слишком длинный текст "
                     f"({words} слов)."
+                )
+
+            if not re.match(r"§\s*\d+\.\d+", text):
+                errors.append(
+                    f"{record_id}: текст не начинается с заголовка §1.X."
+                )
+
+            text_match = re.match(r"§\s*(\d+\.\d+)", text)
+            source_match = (
+                re.search(r"§\s*(\d+\.\d+)", source)
+                if isinstance(source, str)
+                else None
+            )
+
+            if (
+                text_match
+                and source_match
+                and text_match.group(1) != source_match.group(1)
+            ):
+                errors.append(
+                    f"{record_id}: § в тексте "
+                    f"({text_match.group(1)}) не совпадает "
+                    f"с § в источнике ({source_match.group(1)})."
                 )
 
         if not isinstance(source, str) or not source.strip():
