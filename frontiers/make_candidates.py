@@ -510,4 +510,4 @@ if __name__ == "__main__":
 
     except (FileNotFoundError, ValueError) as error:
         print("\nОшибка:", error)
-        raise SystemExit(1)
+        raise SystemExit(1)   
